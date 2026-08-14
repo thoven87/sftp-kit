@@ -12,9 +12,9 @@ jobs:
     runs-on: ubuntu-latest
 
     container:
-      # swift:6.0-noble = Swift 6.0 on Ubuntu 24.04 (Noble).
+      # swift:6.1-noble = Swift 6.1 on Ubuntu 24.04 (Noble).
       # Pin to a specific digest in production to avoid silent toolchain changes.
-      image: swift:6.0-noble
+      image: swift:6.1-noble
 
     steps:
       - name: Checkout
