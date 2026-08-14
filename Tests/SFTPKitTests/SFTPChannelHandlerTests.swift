@@ -194,7 +194,7 @@ struct FrameParsingTests {
         let (channel, handler, _) = makeSession()
         let task = Task { try await handler.waitStatus(id: 99) }
         await Task.yield()
-        try channel.close().wait()
+        try await channel.close()
         await #expect(throws: SFTPError.self) { try await task.value }
     }
 
