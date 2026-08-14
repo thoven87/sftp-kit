@@ -114,7 +114,7 @@ struct SFTPErrorPropagationTests {
         let task = Task { try await handler.waitStatus(id: id) }
         await Task.yield()
 
-        try channel.close().wait()   // triggers channelInactive → failAll
+        try await channel.close()   // triggers channelInactive → failAll
 
         await #expect(throws: SFTPError.self) { try await task.value }
     }

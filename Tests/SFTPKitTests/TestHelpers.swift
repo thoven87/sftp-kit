@@ -79,15 +79,15 @@ func names(id: UInt32, entries: [String]) -> ByteBuffer {
 ///   4 bytes  mtime (uint32, set to 0)
 func namesWithFullAttrs(id: UInt32, entries: [String]) -> ByteBuffer {
     let attrsFlags: UInt32 = 0x0000000F      // SIZE | UIDGID | PERMISSIONS | ACMODTIME
-    let attrsBytes: [UInt8] =
-        be32(attrsFlags)                     // flags (4)
-        + [0,0,0,0, 0,0,0,0]                 // size uint64 (8)
-        + be32(0)                            // uid  (4)
-        + be32(0)                            // gid  (4)
-        + be32(0o040755)                     // permissions directory (4)
-        + be32(0)                            // atime (4)
-        + be32(0)                            // mtime (4)
-    // Total attrs = 4+8+4+4+4+4+4 = 32 bytes
+    // Total attrs = 4+8+4+4+4+4+4 = 32 bytes — broken into appends to avoid
+    // compiler type-check timeout on long [UInt8] + [UInt8] + ... chains.
+    var attrsBytes: [UInt8] = be32(attrsFlags)          // flags (4)
+    attrsBytes += [0,0,0,0, 0,0,0,0]                   // size uint64 (8)
+    attrsBytes += be32(0)                               // uid  (4)
+    attrsBytes += be32(0)                               // gid  (4)
+    attrsBytes += be32(0o040755)                        // permissions directory (4)
+    attrsBytes += be32(0)                               // atime (4)
+    attrsBytes += be32(0)                               // mtime (4)
 
     var payload: [UInt8] = [104] + be32(id) + be32(UInt32(entries.count))
     for name in entries {
