@@ -1,0 +1,58 @@
+name: CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  build-and-test:
+    name: Build & Test (Ubuntu)
+    runs-on: ubuntu-latest
+
+    container:
+      # swift:6.0-noble = Swift 6.0 on Ubuntu 24.04 (Noble).
+      # Pin to a specific digest in production to avoid silent toolchain changes.
+      image: swift:6.0-noble
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Cache Swift PM
+        uses: actions/cache@v4
+        with:
+          path: .build
+          key: ${{ runner.os }}-spm-${{ hashFiles('Package.resolved') }}
+          restore-keys: |
+            ${{ runner.os }}-spm-
+
+      - name: Resolve dependencies
+        run: swift package resolve
+
+      - name: Build (debug)
+        run: swift build --configuration debug
+
+      - name: Build (release)
+        run: swift build --configuration release
+
+      - name: Test
+        run: swift test --enable-code-coverage
+
+      - name: Generate coverage report
+        run: |
+          llvm-cov export \
+            .build/debug/sftp-kitPackageTests.xctest \
+            -instr-profile .build/debug/codecov/default.profdata \
+            -format lcov \
+            -ignore-filename-regex ".build/" \
+            > coverage.lcov
+        continue-on-error: true   # coverage report is best-effort; don't fail the build
+
+      - name: Upload coverage
+        uses: codecov/codecov-action@v4
+        with:
+          files: coverage.lcov
+          fail_ci_if_error: false
+        continue-on-error: true
