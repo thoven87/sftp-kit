@@ -16,58 +16,55 @@ import Testing
 
 // MARK: - SFTPHostKeyValidation
 
+// NIOAsyncTestingEventLoop is used instead of EmbeddedEventLoop: it's thread-safe
+// for Swift concurrency contexts on Linux (EmbeddedEventLoop is not).
 @Suite("SFTPHostKeyValidation")
 struct SFTPHostKeyValidationTests {
 
     @Test("acceptAll succeeds for any host key")
-    func acceptAllSucceedsForAnyKey() throws {
-        // Build a KeyValidator with .acceptAll and verify it always calls succeed.
+    func acceptAllSucceedsForAnyKey() async throws {
         let anyKey = NIOSSHPrivateKey(ed25519Key: .init()).publicKey
-        let loop = EmbeddedEventLoop()
+        let loop = NIOAsyncTestingEventLoop()
         let promise = loop.makePromise(of: Void.self)
         let validator = KeyValidatorTestHelper(validation: .acceptAll)
         validator.validateHostKey(hostKey: anyKey, validationCompletePromise: promise)
-        // If acceptAll works, the promise is succeeded and loop.run() resolves it.
-        loop.run()
-        #expect(throws: Never.self) { try promise.futureResult.wait() }
+        // The validator fulfills the promise synchronously; .get() awaits completion.
+        try await promise.futureResult.get()
     }
 
     @Test("pin succeeds for the expected key")
-    func pinSucceedsForExpectedKey() throws {
+    func pinSucceedsForExpectedKey() async throws {
         let privateKey = NIOSSHPrivateKey(ed25519Key: .init())
         let publicKey = privateKey.publicKey
-        let loop = EmbeddedEventLoop()
+        let loop = NIOAsyncTestingEventLoop()
         let promise = loop.makePromise(of: Void.self)
         let validator = KeyValidatorTestHelper(validation: .pin(expected: publicKey))
         validator.validateHostKey(hostKey: publicKey, validationCompletePromise: promise)
-        loop.run()
-        #expect(throws: Never.self) { try promise.futureResult.wait() }
+        try await promise.futureResult.get()
     }
 
     @Test("pin fails for a different key")
-    func pinFailsForDifferentKey() throws {
+    func pinFailsForDifferentKey() async throws {
         let expectedKey = NIOSSHPrivateKey(ed25519Key: .init()).publicKey
-        let presentedKey = NIOSSHPrivateKey(ed25519Key: .init()).publicKey  // different key
-        let loop = EmbeddedEventLoop()
+        let presentedKey = NIOSSHPrivateKey(ed25519Key: .init()).publicKey
+        let loop = NIOAsyncTestingEventLoop()
         let promise = loop.makePromise(of: Void.self)
         let validator = KeyValidatorTestHelper(validation: .pin(expected: expectedKey))
         validator.validateHostKey(hostKey: presentedKey, validationCompletePromise: promise)
-        loop.run()
-        #expect(throws: SFTPError.self) { try promise.futureResult.wait() }
+        await #expect(throws: SFTPError.self) { try await promise.futureResult.get() }
     }
 
     @Test("pin rejects even a key with the same algorithm but different material")
-    func pinRejectsSameAlgoButDifferentMaterial() throws {
+    func pinRejectsSameAlgoButDifferentMaterial() async throws {
         let key1 = NIOSSHPrivateKey(p256Key: .init()).publicKey
         let key2 = NIOSSHPrivateKey(p256Key: .init()).publicKey
-        #expect(key1 != key2)  // precondition: keys are actually different
+        #expect(key1 != key2)
 
-        let loop = EmbeddedEventLoop()
+        let loop = NIOAsyncTestingEventLoop()
         let promise = loop.makePromise(of: Void.self)
         let validator = KeyValidatorTestHelper(validation: .pin(expected: key1))
         validator.validateHostKey(hostKey: key2, validationCompletePromise: promise)
-        loop.run()
-        #expect(throws: SFTPError.self) { try promise.futureResult.wait() }
+        await #expect(throws: SFTPError.self) { try await promise.futureResult.get() }
     }
 }
 
@@ -78,7 +75,7 @@ struct SFTPErrorPropagationTests {
 
     @Test("serverError preserves code through async boundary")
     func serverErrorPreservesCode() async throws {
-        let (channel, handler) = makeEmbeddedSession()
+        let (channel, handler) = try await makeEmbeddedSession()
         let id = handler.nextId()
 
         let task = Task {
@@ -91,7 +88,7 @@ struct SFTPErrorPropagationTests {
         let msg = Array("disk full".utf8)
         let payload: [UInt8] = [101] + be32(id) + be32(4) + be32(UInt32(msg.count)) + msg
         buf.writeSFTPFrame(payload)
-        try channel.writeInbound(buf)
+        try await channel.writeInbound(buf)
 
         do {
             try await task.value
@@ -108,7 +105,7 @@ struct SFTPErrorPropagationTests {
 
     @Test("connectionClosed error is thrown when channel goes inactive")
     func connectionClosedOnChannelInactive() async throws {
-        let (channel, handler) = makeEmbeddedSession()
+        let (channel, handler) = try await makeEmbeddedSession()
         let id = handler.nextId()
 
         let task = Task { try await handler.waitStatus(id: id) }
@@ -122,7 +119,7 @@ struct SFTPErrorPropagationTests {
 
 // MARK: - Helpers
 
-import NIOEmbedded
+import NIOEmbedded   // NIOAsyncTestingEventLoop
 import NIOCore
 
 /// Thin wrapper so tests can call `validateHostKey` without full SSH connection setup.
