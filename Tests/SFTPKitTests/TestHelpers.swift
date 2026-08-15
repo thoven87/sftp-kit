@@ -106,25 +106,39 @@ func versionResponse(_ v: UInt32 = 3) -> ByteBuffer {
 }
 
 // MARK: - Channel factory
+//
+// Uses NIOAsyncTestingChannel + NIOAsyncTestingEventLoop instead of
+// EmbeddedChannel + EmbeddedEventLoop.
+//
+// EmbeddedEventLoop is NOT thread-safe: it panics when accessed from a different
+// OS thread than the one that created it.  Swift Testing's async executor can
+// resume a coroutine on any cooperative thread after each `await`, so every
+// EmbeddedEventLoop operation after the first `await Task.yield()` hits that
+// check and prints the "NIO API misuse" error.
+//
+// NIOAsyncTestingEventLoop is designed for exactly this scenario — it is
+// thread-safe and correct inside Swift concurrency contexts.
 
-func makeEmbeddedSession() -> (EmbeddedChannel, SFTPChannelHandler) {
+func makeEmbeddedSession() async throws -> (NIOAsyncTestingChannel, SFTPChannelHandler) {
     let handler = SFTPChannelHandler()
-    let channel = EmbeddedChannel(handler: handler, loop: EmbeddedEventLoop())
+    let channel = NIOAsyncTestingChannel()
+    try await channel.pipeline.addHandler(handler).get()
     return (channel, handler)
 }
 
-func makeSessionWithChannel() -> (EmbeddedChannel, SFTPChannelHandler, SFTPSession) {
+func makeSessionWithChannel() async throws -> (NIOAsyncTestingChannel, SFTPChannelHandler, SFTPSession) {
     let handler = SFTPChannelHandler()
-    let channel = EmbeddedChannel(handler: handler, loop: EmbeddedEventLoop())
+    let channel = NIOAsyncTestingChannel()
+    try await channel.pipeline.addHandler(handler).get()
     let session = SFTPSession(channel: channel, handler: handler)
     return (channel, handler, session)
 }
 
 // MARK: - Read outbound
 
-func readOutbound(_ channel: EmbeddedChannel) throws -> [UInt8] {
+func readOutbound(_ channel: NIOAsyncTestingChannel) async throws -> [UInt8] {
     var all: [UInt8] = []
-    while let buf = try channel.readOutbound(as: ByteBuffer.self) {
+    while let buf = try await channel.readOutbound(as: ByteBuffer.self) {
         all += buf.readableBytesView
     }
     return all

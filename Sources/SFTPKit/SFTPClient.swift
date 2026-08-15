@@ -62,17 +62,42 @@ public enum SFTPAuthentication: Sendable {
 
 /// How the SFTP client validates the server's public host key.
 public enum SFTPHostKeyValidation: Sendable {
-  /// Accept any host key. Suitable for development / test environments.
+  /// Accept any host key without verification.
+  ///
+  /// **Only use in development / UAT environments.** In production this enables
+  /// MITM attacks against the SFTP channel, which could expose PHI/PII in transit.
   case acceptAll
 
   /// Accept only if the server's key exactly matches `expected`.
   ///
-  /// Parse a known host key from its OpenSSH public key string:
-  /// ```swift
-  /// let key = try NIOSSHPublicKey(openSSHPublicKey: "ssh-ed25519 AAAAC3Nza...")
-  /// hostKeyValidation: .pin(expected: key)
-  /// ```
+  /// Prefer the convenience factory `pinOpenSSH(_:)` over constructing this case
+  /// directly — it hides the NIOSSH type from the caller.
   case pin(expected: NIOSSHPublicKey)
+
+  // MARK: - Convenience
+
+  /// Build a `.pin` value from a raw OpenSSH public key string.
+  ///
+  /// Obtain the key from a trusted network connection:
+  /// ```
+  /// ssh-keyscan -p 2222 sftp.mft.oxisaas.com
+  /// # Emits a line like:
+  /// #   sftp.mft.oxisaas.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5...
+  /// # Use only the key portion — everything after the first space + host field:
+  /// #   ssh-ed25519 AAAAC3NzaC1lZDI1NTE5...
+  /// ```
+  ///
+  /// ```swift
+  /// let validation = try SFTPHostKeyValidation.pinOpenSSH(
+  ///     "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5..."
+  /// )
+  /// ```
+  ///
+  /// - Throws: `NIOSSHError` when the string is not a valid OpenSSH public key.
+  public static func pinOpenSSH(_ openSSHPublicKey: String) throws -> SFTPHostKeyValidation {
+    let key = try NIOSSHPublicKey(openSSHPublicKey: openSSHPublicKey)
+    return .pin(expected: key)
+  }
 }
 
 // MARK: - SFTPClient
