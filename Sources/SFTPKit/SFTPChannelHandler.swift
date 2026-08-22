@@ -252,32 +252,82 @@ private func skipSFTPAttrs(_ buf: inout ByteBuffer) -> Bool {
   return true
 }
 
+// MARK: - Shared local result types (file-private; defined once, not per-call)
+
+/// Outcome of atomically checking VersionLatch state before registering a continuation.
+private enum VersionSettlement: Sendable {
+  case succeeded
+  case failed(any Error)
+}
+
+/// Outcome of atomically checking PendingTable state before registering a continuation.
+private enum PendingOutcome: Sendable {
+  case closed(any Error)
+  case arrived(PendingTable.Response)
+  case registered
+}
+
 // MARK: - VersionLatch
 
 /// Single-use latch for the SSH_FXP_VERSION handshake response.
 ///
-/// Two-state design prevents the flush-before-register race:
-///   - `fulfill()` called before `wait()`:  stores `.arrived`; `wait()` resumes immediately.
-///   - `wait()` called before `fulfill()`:  stores `.pending(cont)`; `fulfill()` resumes it.
+/// Three-state slot prevents two independent races:
+///
+/// **Flush-before-register race** (`fulfill` before `wait`):
+///   `.arrived` is stored; `wait` picks it up and resumes without suspending.
+///
+/// **Pre-registration cancellation race** (cancellation before `wait` stores its slot):
+///   `onCancel` fires while slot is nil and does nothing; then `wait` stores the
+///   continuation and can hang indefinitely. Fixed by checking `Task.isCancelled`
+///   immediately after registration and self-cancelling if the window was hit.
+///
+/// **Failure-before-wait race** (`fail` before `wait`):
+///   Without a persistent failed state `fail` resets the slot to nil, so a
+///   subsequent `wait` writes to an already-closed channel and blocks for the
+///   outer timeout. `.failed` retains the error; `wait` resumes immediately.
 private final class VersionLatch: Sendable {
   private enum Slot: Sendable {
     case pending(CheckedContinuation<Void, any Error>)
     case arrived
+    case failed(any Error)
   }
   private let box = NIOLockedValueBox<Slot?>(nil)
 
   func wait(then action: @Sendable () -> Void) async throws {
+    // Preflight: same pre-registration race as PendingTable.wait — onCancel fires
+    // while the slot is nil, does nothing, then the body stores the continuation
+    // and calls action() to flush SSH_FXP_INIT to an already-cancelled context.
+    try Task.checkCancellation()
     try await withTaskCancellationHandler {
       try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, any Error>) in
-        let alreadyArrived = box.withLockedValue { slot -> Bool in
-          if case .arrived = slot { return true }
-          slot = .pending(cont)
-          return false
+        // Check for already-settled states (arrived / failed) atomically with registration.
+        let settled = box.withLockedValue { slot -> VersionSettlement? in
+          switch slot {
+          case .arrived:        return .succeeded
+          case .failed(let e): return .failed(e)
+          case nil, .pending:  slot = .pending(cont); return nil
+          }
         }
-        if alreadyArrived {
-          cont.resume()
-        } else {
-          action()  // flush after slot is registered
+        switch settled {
+        case .succeeded:       cont.resume()
+        case .failed(let e):   cont.resume(throwing: e)
+        case nil:
+          // Slot registered. Now guard against the pre-registration cancellation
+          // race: `onCancel` may have already fired (slot was nil at the time) and
+          // done nothing. If the task is now cancelled we must self-cancel so the
+          // continuation is not left suspended.
+          if Task.isCancelled {
+            // Try to claim our own slot before `onCancel` can race with us.
+            let removed = box.withLockedValue { slot -> Bool in
+              guard case .pending = slot else { return false }  // onCancel got there first
+              slot = nil
+              return true
+            }
+            if removed { cont.resume(throwing: CancellationError()) }
+            // !removed → onCancel won the race and already resumed cont; do not touch it.
+          } else {
+            action()   // flush only after slot is registered
+          }
         }
       }
     } onCancel: {
@@ -293,13 +343,9 @@ private final class VersionLatch: Sendable {
   func fulfill() {
     let cont = box.withLockedValue { slot -> CheckedContinuation<Void, any Error>? in
       switch slot {
-      case .pending(let c):
-        slot = nil
-        return c
-      case nil:
-        slot = .arrived
-        return nil  // wait not yet called
-      case .arrived: return nil  // duplicate (ignore)
+      case .pending(let c): slot = nil; return c
+      case nil: slot = .arrived; return nil   // wait not yet called
+      case .arrived, .failed: return nil      // duplicate / already settled
       }
     }
     cont?.resume()
@@ -307,12 +353,11 @@ private final class VersionLatch: Sendable {
 
   func fail(with error: any Error) {
     let cont = box.withLockedValue { slot -> CheckedContinuation<Void, any Error>? in
-      guard case .pending(let c) = slot else {
-        slot = nil
-        return nil
-      }
-      slot = nil
-      return c
+      if case .pending(let c) = slot { slot = nil; return c }
+      // Retain the error so a subsequent wait() resumes immediately rather than
+      // writing to the already-closed channel and waiting for the outer timeout.
+      slot = .failed(error)
+      return nil
     }
     cont?.resume(throwing: error)
   }
@@ -322,14 +367,23 @@ private final class VersionLatch: Sendable {
 
 /// Thread-safe table of in-flight SFTP request continuations.
 ///
-/// Two-state design prevents the flush-before-register race (Bug 2):
-///   - If `fulfill` fires before `wait` registers: stores `.arrived(r)`; `wait` resumes immediately.
-///   - If `wait` registers before `fulfill`: stores `.pending(cont)`; `fulfill` resumes it.
+/// Fixes three races in the previous two-state design:
 ///
-/// `withTaskCancellationHandler` in `wait` makes every pending continuation cancellable
-/// (Bug 4): when the enclosing task is cancelled the continuation is removed from the table
-/// and resumed with `CancellationError`, unblocking the task so `defer` blocks run and the
-/// SSH channel is properly closed.
+/// **Flush-before-register race**: `fulfill` fires before `wait` registers its slot.
+///   `.arrived(r)` is stored; `wait` picks it up and resumes without suspending.
+///
+/// **Pre-registration cancellation race**: `onCancel` fires while the slot for `id`
+///   is nil (task was cancelled before `wait` ran or between `withTaskCancellationHandler`
+///   entering and the continuation being stored). `onCancel` does nothing; the continuation
+///   is then stored and can hang indefinitely. Fixed: after registering, check
+///   `Task.isCancelled` and self-cancel, carefully avoiding double-resume if `onCancel`
+///   wins the same race.
+///
+/// **Failure-before-wait race**: `failAll` fires before `wait(id:)` is called.
+///   Without a persistent closed state the table is empty after `failAll`, so a subsequent
+///   `wait(id:)` writes to the closed channel and blocks for the outer timeout. Fixed:
+///   `failAll` records `closedError`; `wait` checks it atomically with slot registration
+///   and resumes immediately with that error.
 private final class PendingTable: Sendable {
   enum Response: Sendable {
     case handle(ByteBuffer)
@@ -343,33 +397,59 @@ private final class PendingTable: Sendable {
     case arrived(Response)
   }
 
-  private let box = NIOLockedValueBox<[UInt32: Slot]>([:])
+  // All fields are individually Sendable (CheckedContinuation, any Error, Dictionary);
+  private struct State: Sendable {
+    var slots: [UInt32: Slot] = [:]
+    var closedError: (any Error)? = nil
+  }
+  private let box = NIOLockedValueBox<State>(.init())
 
   /// Register the pending entry, call `action` (flush), then suspend until the response
-  /// arrives or the task is cancelled.
+  /// arrives, the channel is closed, or the task is cancelled.
   ///
   /// `action` is invoked synchronously inside `withCheckedThrowingContinuation` — after
   /// the continuation is stored — so a response cannot arrive before the entry exists.
   func wait(id: UInt32, then action: @Sendable () -> Void = {}) async throws -> Response {
-    try await withTaskCancellationHandler {
+    // Preflight: if the task is already cancelled, throw before touching the table.
+    // Without this, onCancel fires while the slot is still absent, does nothing,
+    // and the body then stores a continuation that can never be resumed — and
+    // calls action() to flush a live packet to a channel whose reply will be ignored.
+    try Task.checkCancellation()
+    return try await withTaskCancellationHandler {
       try await withCheckedThrowingContinuation { cont in
-        let alreadyArrived = box.withLockedValue { table -> Response? in
-          if case .arrived(let r) = table[id] {
-            table.removeValue(forKey: id)
-            return r
+        // Atomically check closed/arrived state and register.
+        let outcome = box.withLockedValue { state -> PendingOutcome in
+          if let e = state.closedError { return .closed(e) }
+          if case .arrived(let r) = state.slots[id] {
+            state.slots.removeValue(forKey: id)
+            return .arrived(r)
           }
-          table[id] = .pending(cont)
-          return nil
+          state.slots[id] = .pending(cont)
+          return .registered
         }
-        if let r = alreadyArrived {
-          cont.resume(returning: r)  // response beat us; no suspension needed
-        } else {
-          action()  // flush only after slot is registered
+        switch outcome {
+        case .closed(let e):   cont.resume(throwing: e)
+        case .arrived(let r):  cont.resume(returning: r)
+        case .registered:
+          // Guard against the pre-registration cancellation race: `onCancel` may have
+          // already fired (slot was absent) and done nothing. If the task is now cancelled
+          // we self-cancel, carefully avoiding double-resume if `onCancel` got there first.
+          if Task.isCancelled {
+            let removed = box.withLockedValue { state -> Bool in
+              guard case .pending = state.slots[id] else { return false }
+              state.slots.removeValue(forKey: id)
+              return true
+            }
+            if removed { cont.resume(throwing: CancellationError()) }
+            // !removed → onCancel won the race and already resumed cont; do not touch it.
+          } else {
+            action()
+          }
         }
       }
     } onCancel: {
-      let cont = self.box.withLockedValue { table -> CheckedContinuation<Response, any Error>? in
-        guard case .pending(let c) = table.removeValue(forKey: id) else { return nil }
+      let cont = self.box.withLockedValue { state -> CheckedContinuation<Response, any Error>? in
+        guard case .pending(let c) = state.slots.removeValue(forKey: id) else { return nil }
         return c
       }
       cont?.resume(throwing: CancellationError())
@@ -377,30 +457,32 @@ private final class PendingTable: Sendable {
   }
 
   func fulfill(id: UInt32, with response: Response) {
-    let cont = box.withLockedValue { table -> CheckedContinuation<Response, any Error>? in
-      switch table[id] {
+    let cont = box.withLockedValue { state -> CheckedContinuation<Response, any Error>? in
+      switch state.slots[id] {
       case .pending(let c):
-        table.removeValue(forKey: id)
+        state.slots.removeValue(forKey: id)
         return c
       case nil:
-        // Continuation not yet registered — store response for pickup.
-        table[id] = .arrived(response)
+        // Continuation not yet registered — store response unless channel is already closed.
+        if state.closedError == nil { state.slots[id] = .arrived(response) }
         return nil
       case .arrived:
-        // Duplicate fulfill — ignore.
-        return nil
+        return nil  // duplicate fulfill — ignore
       }
     }
     cont?.resume(returning: response)
   }
 
   func failAll(with error: any Error) {
-    let conts = box.withLockedValue { table -> [CheckedContinuation<Response, any Error>] in
-      let cs = table.values.compactMap { slot -> CheckedContinuation<Response, any Error>? in
+    let conts = box.withLockedValue { state -> [CheckedContinuation<Response, any Error>] in
+      let cs = state.slots.values.compactMap { slot -> CheckedContinuation<Response, any Error>? in
         guard case .pending(let c) = slot else { return nil }
         return c
       }
-      table = [:]
+      state.slots = [:]
+      // Retain the error so future wait() calls resume immediately rather than
+      // writing to the closed channel and blocking for the outer timeout.
+      state.closedError = error
       return cs
     }
     for c in conts { c.resume(throwing: error) }
