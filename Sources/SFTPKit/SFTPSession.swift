@@ -166,8 +166,14 @@ actor SFTPSession {
     writeLen(&buf, 5)
     buf.writeInteger(UInt8(1))  // SSH_FXP_INIT
     writeU32(&buf, 3)  // version 3
-    flush(buf)
-    try await handler.waitVersion()
+    // Register before flush: waitVersion calls action (flush) after the
+    // version-latch entry is stored, preventing the response-before-register race.
+    let ch = channel
+    let pkt = buf  // let-copy: @Sendable closure cannot capture var
+    try await handler.waitVersion(then: {
+      ch.write(pkt, promise: nil)
+      ch.flush()
+    })
   }
 
   // MARK: - Upload
@@ -198,7 +204,7 @@ actor SFTPSession {
 
   /// Streaming upload — consumes `stream` chunk-by-chunk without buffering the
   /// entire payload in memory.  Each source chunk is automatically sub-divided
-  /// into 32 KB SFTP write packets as required by the SFTP v3 spec.
+  /// into ≤32 KB SFTP write packets as required by the SFTP v3 spec.
   ///
   /// The `await sendWrite` on every packet provides natural backpressure:
   /// the next chunk is not pulled from `stream` until the previous packet has
@@ -206,8 +212,11 @@ actor SFTPSession {
   ///
   /// Caller must NOT detach a `Task` — the same close-before-channel-close
   /// rule as `upload(data:)` applies here.
-  nonisolated func upload<S: AsyncSequence & Sendable>(
-    stream: S,
+  /// `sending` (not `& Sendable`) — the sequence is consumed once by this function
+  /// and never shared. Callers do not need the type to globally conform to `Sendable`;
+  /// they only need to transfer ownership at the call site.
+  nonisolated func upload<S: AsyncSequence>(
+    _ stream: sending S,
     path: String
   ) async throws where S.Element == ByteBuffer {
     let id = handler.nextId()
@@ -223,6 +232,14 @@ actor SFTPSession {
           try await sendWrite(handle: handle, offset: offset, data: subchunk)
           offset += UInt64(n)
         }
+      }
+      // An AsyncSequence signals cancellation by returning nil from next() rather
+      // than throwing (notably AsyncThrowingStream). The for-try-await loop then
+      // exits normally even though only a truncated file was written. Detect this
+      // and fail so a partial upload is never reported as success.
+      if Task.isCancelled {
+        try? await sendClose(handle: handle)
+        throw CancellationError()
       }
     } catch {
       try? await sendClose(handle: handle)
@@ -281,116 +298,146 @@ actor SFTPSession {
   }
 
   // MARK: - Wire requests (internal for testability)
+  //
+  // Every send method follows the same pattern:
+  //   1. Allocate and encode the outbound packet (no I/O yet).
+  //   2. Call handler.wait*(id:, then: { channel.write + flush }) which:
+  //        a. Registers the pending continuation in the table.
+  //        b. THEN executes the closure (writes + flushes the packet).
+  //        c. Suspends until the response arrives or the task is cancelled.
+  //
+  // Step (b) happens after (a), eliminating the flush-before-register race
+  // where a server response could arrive before the pending entry exists and
+  // be silently dropped (leaving the caller suspended indefinitely).
+  //
+  // Encoding uses writeBuffer / writeString instead of readBytes -> [UInt8] -> writeBytes
+  // to avoid the intermediate [UInt8] allocation and double copy (Bug 1).
 
   nonisolated func sendOpen(id: UInt32, path: String, flags: UInt32) async throws -> ByteBuffer {
-    let pathB = Array(path.utf8)
-    let payLen = 1 + 4 + 4 + pathB.count + 4 + 4
+    let pathUTF8 = path.utf8
+    let payLen = 1 + 4 + 4 + pathUTF8.count + 4 + 4
     var buf = allocBuf(length: 4 + payLen)
     writeLen(&buf, payLen)
     buf.writeInteger(UInt8(3))  // SSH_FXP_OPEN
     writeU32(&buf, id)
-    writeBytes(&buf, pathB)
+    writeSFTPString(&buf, path)  // 4-byte length prefix + UTF-8 bytes, no [UInt8] copy
     writeU32(&buf, flags)
     writeU32(&buf, 0)
-    flush(buf)
-    return try await handler.waitHandle(id: id)
+    let ch = channel
+    let pkt = buf
+    return try await handler.waitHandle(id: id) {
+      ch.write(pkt, promise: nil)
+      ch.flush()
+    }
   }
 
   nonisolated func sendOpenDir(id: UInt32, path: String) async throws -> ByteBuffer {
-    let pathB = Array(path.utf8)
-    let payLen = 1 + 4 + 4 + pathB.count
+    let pathUTF8 = path.utf8
+    let payLen = 1 + 4 + 4 + pathUTF8.count
     var buf = allocBuf(length: 4 + payLen)
     writeLen(&buf, payLen)
     buf.writeInteger(UInt8(11))  // SSH_FXP_OPENDIR
     writeU32(&buf, id)
-    writeBytes(&buf, pathB)
-    flush(buf)
-    return try await handler.waitHandle(id: id)
+    writeSFTPString(&buf, path)
+    let ch = channel
+    let pkt = buf
+    return try await handler.waitHandle(id: id) {
+      ch.write(pkt, promise: nil)
+      ch.flush()
+    }
   }
 
   nonisolated func sendClose(handle: ByteBuffer) async throws {
     let id = handler.nextId()
-    var h = handle
-    let hB = h.readBytes(length: h.readableBytes) ?? []
-    let payLen = 1 + 4 + 4 + hB.count
+    let payLen = 1 + 4 + 4 + handle.readableBytes
     var buf = allocBuf(length: 4 + payLen)
     writeLen(&buf, payLen)
     buf.writeInteger(UInt8(4))  // SSH_FXP_CLOSE
     writeU32(&buf, id)
-    writeBytes(&buf, hB)
-    flush(buf)
-    try await handler.waitStatus(id: id)
+    writeSFTPBuffer(&buf, handle)  // direct ByteBuffer → ByteBuffer, no [UInt8]
+    let ch = channel
+    let pkt = buf
+    try await handler.waitStatus(id: id) {
+      ch.write(pkt, promise: nil)
+      ch.flush()
+    }
   }
 
+  /// Zero-copy write: encodes handle and data directly into the outbound ByteBuffer
+  /// via `writeBuffer`, avoiding the `readBytes → [UInt8] → writeBytes` path that
+  /// allocated an intermediate array and incurred two copies per 32 KB packet.
   nonisolated func sendWrite(handle: ByteBuffer, offset: UInt64, data: ByteBuffer) async throws {
     let id = handler.nextId()
-    var h = handle
-    let hB = h.readBytes(length: h.readableBytes) ?? []
-    var d = data
-    let dB = d.readBytes(length: d.readableBytes) ?? []
-    let payLen = 1 + 4 + 4 + hB.count + 8 + 4 + dB.count
+    let payLen = 1 + 4 + 4 + handle.readableBytes + 8 + 4 + data.readableBytes
     var buf = allocBuf(length: 4 + payLen)
     writeLen(&buf, payLen)
     buf.writeInteger(UInt8(6))  // SSH_FXP_WRITE
     writeU32(&buf, id)
-    writeBytes(&buf, hB)
+    writeSFTPBuffer(&buf, handle)
     writeU64(&buf, offset)
-    writeBytes(&buf, dB)
-    flush(buf)
-    try await handler.waitStatus(id: id)
+    writeSFTPBuffer(&buf, data)
+    let ch = channel
+    let pkt = buf
+    try await handler.waitStatus(id: id) {
+      ch.write(pkt, promise: nil)
+      ch.flush()
+    }
   }
 
   nonisolated func sendRead(handle: ByteBuffer, offset: UInt64, length: UInt32) async throws
     -> ByteBuffer
   {
     let id = handler.nextId()
-    var h = handle
-    let hB = h.readBytes(length: h.readableBytes) ?? []
-    let payLen = 1 + 4 + 4 + hB.count + 8 + 4
+    let payLen = 1 + 4 + 4 + handle.readableBytes + 8 + 4
     var buf = allocBuf(length: 4 + payLen)
     writeLen(&buf, payLen)
     buf.writeInteger(UInt8(5))  // SSH_FXP_READ
     writeU32(&buf, id)
-    writeBytes(&buf, hB)
+    writeSFTPBuffer(&buf, handle)
     writeU64(&buf, offset)
     writeU32(&buf, length)
-    flush(buf)
-    return try await handler.waitData(id: id)
+    let ch = channel
+    let pkt = buf
+    return try await handler.waitData(id: id) {
+      ch.write(pkt, promise: nil)
+      ch.flush()
+    }
   }
 
   /// SSH_FXP_REMOVE (opcode 13) — delete a file by absolute path.
-  /// The server returns SSH_FXP_STATUS; `waitStatus` throws on any non-OK result.
   nonisolated func sendRemove(path: String) async throws {
     let id = handler.nextId()
-    let pathB = Array(path.utf8)
-    let payLen = 1 + 4 + 4 + pathB.count
+    let pathUTF8 = path.utf8
+    let payLen = 1 + 4 + 4 + pathUTF8.count
     var buf = allocBuf(length: 4 + payLen)
     writeLen(&buf, payLen)
     buf.writeInteger(UInt8(13))  // SSH_FXP_REMOVE
     writeU32(&buf, id)
-    writeBytes(&buf, pathB)
-    flush(buf)
-    try await handler.waitStatus(id: id)
+    writeSFTPString(&buf, path)
+    let ch = channel
+    let pkt = buf
+    try await handler.waitStatus(id: id) {
+      ch.write(pkt, promise: nil)
+      ch.flush()
+    }
   }
 
   nonisolated func sendReadDir(handle: ByteBuffer) async throws -> [String] {
     let id = handler.nextId()
-    var h = handle
-    let hB = h.readBytes(length: h.readableBytes) ?? []
-    let payLen = 1 + 4 + 4 + hB.count
+    let payLen = 1 + 4 + 4 + handle.readableBytes
     var buf = allocBuf(length: 4 + payLen)
     writeLen(&buf, payLen)
     buf.writeInteger(UInt8(12))  // SSH_FXP_READDIR
     writeU32(&buf, id)
-    writeBytes(&buf, hB)
-    flush(buf)
-    return try await handler.waitNames(id: id)
+    writeSFTPBuffer(&buf, handle)
+    let ch = channel
+    let pkt = buf
+    return try await handler.waitNames(id: id) {
+      ch.write(pkt, promise: nil)
+      ch.flush()
+    }
   }
 
-  nonisolated private func flush(_ buf: ByteBuffer) {
-    channel.write(buf, promise: nil)
-    channel.flush()
-  }
 }
 
 // MARK: - Encoding helpers
@@ -411,7 +458,17 @@ private func writeU64(_ buf: inout ByteBuffer, _ v: UInt64) {
   buf.writeInteger(v, endianness: .big)
 }
 
-private func writeBytes(_ buf: inout ByteBuffer, _ bytes: [UInt8]) {
-  writeU32(&buf, UInt32(bytes.count))
-  buf.writeBytes(bytes)
+/// Encode an SFTP length-prefixed string without materialising an intermediate [UInt8].
+/// SFTP strings are: uint32 length + raw bytes.
+private func writeSFTPString(_ buf: inout ByteBuffer, _ s: String) {
+  writeU32(&buf, UInt32(s.utf8.count))
+  buf.writeString(s)
+}
+
+/// Encode an SFTP length-prefixed byte sequence directly from a ByteBuffer.
+/// Single memcpy into the outbound buffer — no intermediate [UInt8] allocation.
+private func writeSFTPBuffer(_ buf: inout ByteBuffer, _ src: ByteBuffer) {
+  var s = src  // take a mutable copy of the value (ByteBuffer is a struct)
+  writeU32(&buf, UInt32(s.readableBytes))
+  buf.writeBuffer(&s)
 }

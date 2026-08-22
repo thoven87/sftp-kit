@@ -164,7 +164,8 @@ public struct SFTPClient: Sendable {
     try await withSession { session in
       try await session.upload(data: buffer, path: "\(directory)/\(filename)")
     }
-    logger.debug("SFTP upload complete", metadata: ["filename": "\(filename)", "to": "\(directory)"])
+    logger.debug(
+      "SFTP upload complete", metadata: ["filename": "\(filename)", "to": "\(directory)"])
   }
 
   /// Write `content` as a UTF-8 file to `directory/filename` on the server.
@@ -194,11 +195,13 @@ public struct SFTPClient: Sendable {
     filename: String,
     to directory: String
   ) async throws where S.Element == ByteBuffer {
-    logger.debug("SFTP stream-uploading", metadata: ["filename": "\(filename)", "to": "\(directory)"])
+    logger.debug(
+      "SFTP stream-uploading", metadata: ["filename": "\(filename)", "to": "\(directory)"])
     try await withSession { session in
-      try await session.upload(stream: stream, path: "\(directory)/\(filename)")
+      try await session.upload(stream, path: "\(directory)/\(filename)")
     }
-    logger.debug("SFTP stream-upload complete", metadata: ["filename": "\(filename)", "to": "\(directory)"])
+    logger.debug(
+      "SFTP stream-upload complete", metadata: ["filename": "\(filename)", "to": "\(directory)"])
   }
 
   // MARK: - List directory
