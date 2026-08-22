@@ -154,22 +154,54 @@ public struct SFTPClient: Sendable {
 
   // MARK: - Upload
 
-  /// Write `content` as a UTF-8 file to `directory/filename` on the server.
-  public func upload(content: String, filename: String, to directory: String) async throws {
+  /// Write a `ByteBuffer` to `directory/filename` on the server.
+  ///
+  /// Prefer this over `upload(content:filename:to:)` when the payload is already
+  /// in NIO form (e.g. downloaded from GCS via `GCSReader`) — avoids a
+  /// `ByteBuffer → String → ByteBuffer` round-trip.
+  public func upload(buffer: ByteBuffer, filename: String, to directory: String) async throws {
     logger.debug("SFTP uploading", metadata: ["filename": "\(filename)", "to": "\(directory)"])
     try await withSession { session in
-      // List the SFTP root to verify path structure.
-      // IBM Sterling MFT may present the inbox as the home directory itself
-      // (file goes at root, no subdirectory) rather than as a subdirectory.
-      // Remove once the correct path is confirmed working in production.
-      let rootEntries = try await session.listDirectory(atPath: ".")
-      self.logger.debug("SFTP root listing",
-        metadata: ["entries": "\(rootEntries)", "expected_dir": "\(directory)"])
-      try await session.upload(
-        data: ByteBuffer(string: content),
-        path: "\(directory)/\(filename)")
+      try await session.upload(data: buffer, path: "\(directory)/\(filename)")
     }
-    logger.debug("SFTP upload complete", metadata: ["filename": "\(filename)", "to": "\(directory)"])
+    logger.debug(
+      "SFTP upload complete", metadata: ["filename": "\(filename)", "to": "\(directory)"])
+  }
+
+  /// Write `content` as a UTF-8 file to `directory/filename` on the server.
+  ///
+  /// Convenience wrapper around `upload(buffer:filename:to:)` for callers that
+  /// already have a `String`. For callers with a `ByteBuffer`, use the buffer
+  /// overload directly to avoid re-encoding.
+  public func upload(content: String, filename: String, to directory: String) async throws {
+    try await upload(buffer: ByteBuffer(string: content), filename: filename, to: directory)
+  }
+
+  /// Stream-upload from an `AsyncSequence<ByteBuffer>` to `directory/filename`.
+  ///
+  /// The SFTP session stays alive for the duration of iteration; the connection
+  /// is closed after the last chunk is acknowledged and the file handle is closed.
+  /// Peak memory usage is one source chunk (plus its 32 KB SFTP sub-chunks) —
+  /// the full payload is never buffered.
+  ///
+  /// Typical use — stream directly from GCS to SFTP:
+  /// ```swift
+  /// try await GCSReader.withStream(bucket: "brebo-edi-files", object: key, using: httpClient) { body in
+  ///     try await sftpClient.upload(stream: body, filename: "batch.dat", to: "PROD/Inbound")
+  /// }
+  /// ```
+  public func upload<S: AsyncSequence & Sendable>(
+    stream: S,
+    filename: String,
+    to directory: String
+  ) async throws where S.Element == ByteBuffer {
+    logger.debug(
+      "SFTP stream-uploading", metadata: ["filename": "\(filename)", "to": "\(directory)"])
+    try await withSession { session in
+      try await session.upload(stream, path: "\(directory)/\(filename)")
+    }
+    logger.debug(
+      "SFTP stream-upload complete", metadata: ["filename": "\(filename)", "to": "\(directory)"])
   }
 
   // MARK: - List directory
@@ -196,7 +228,9 @@ public struct SFTPClient: Sendable {
   ///     fileHandle.write(Data(buffer: chunk))   // write to disk without buffering all
   /// }
   /// ```
-  public func download(filename: String, from directory: String) -> AsyncThrowingStream<ByteBuffer, Error> {
+  public func download(filename: String, from directory: String) -> AsyncThrowingStream<
+    ByteBuffer, Error
+  > {
     let path = "\(directory)/\(filename)"
     logger.debug("SFTP downloading", metadata: ["filename": "\(filename)", "from": "\(directory)"])
     return AsyncThrowingStream { continuation in
@@ -207,7 +241,8 @@ public struct SFTPClient: Sendable {
               continuation.yield(chunk)
             }
           }
-          self.logger.debug("SFTP download complete", metadata: ["filename": "\(filename)", "from": "\(directory)"])
+          self.logger.debug(
+            "SFTP download complete", metadata: ["filename": "\(filename)", "from": "\(directory)"])
           continuation.finish()
         } catch {
           continuation.finish(throwing: error)
@@ -272,9 +307,11 @@ public struct SFTPClient: Sendable {
             )
           }
 
-        self.logger.debug("SFTP connecting", metadata: ["host": "\(self.host)", "port": "\(self.port)"])
+        self.logger.debug(
+          "SFTP connecting", metadata: ["host": "\(self.host)", "port": "\(self.port)"])
         let channel = try await bootstrap.connect(host: self.host, port: self.port).get()
-        self.logger.debug("SFTP TCP connected", metadata: ["host": "\(self.host)", "port": "\(self.port)"])
+        self.logger.debug(
+          "SFTP TCP connected", metadata: ["host": "\(self.host)", "port": "\(self.port)"])
 
         // Add a HandshakeHandler BEFORE any SSH traffic is processed so it
         // can catch UserAuthSuccessEvent (fired by NIO-SSH when the server
@@ -290,7 +327,8 @@ public struct SFTPClient: Sendable {
 
         let sshHandler = try await channel.pipeline.handler(type: NIOSSHHandler.self).get()
         self.logger.debug("SFTP opening session channel")
-        let session = try await SFTPSession.open(on: channel.eventLoop, sshHandler: sshHandler, logger: self.logger)
+        let session = try await SFTPSession.open(
+          on: channel.eventLoop, sshHandler: sshHandler, logger: self.logger)
         self.logger.debug("SFTP session ready")
         defer {
           self.logger.debug("SFTP disconnecting")
