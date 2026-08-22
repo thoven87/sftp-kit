@@ -41,7 +41,7 @@ struct SFTPClientIntegrationTests {
       host: host,
       port: port,
       authentication: .password(username: user, password: pass),
-      hostKeyValidation: .acceptAll,   // test server — no pinning needed
+      hostKeyValidation: .acceptAll,  // test server — no pinning needed
       timeout: .seconds(30)
     )
   }
@@ -58,7 +58,7 @@ struct SFTPClientIntegrationTests {
   func stringUploadDownloadRoundTrip() async throws {
     guard let client = makeClient() else { return }
 
-    let content  = "sftp-kit string round-trip \(UUID().uuidString)"
+    let content = "sftp-kit string round-trip \(UUID().uuidString)"
     let filename = "str-\(UUID().uuidString).txt"
 
     try await client.upload(content: content, filename: filename, to: dir)
@@ -72,8 +72,8 @@ struct SFTPClientIntegrationTests {
   func byteBufferUploadDownloadRoundTrip() async throws {
     guard let client = makeClient() else { return }
 
-    let content  = "sftp-kit ByteBuffer round-trip \(UUID().uuidString)"
-    var buffer   = ByteBuffer(string: content)
+    let content = "sftp-kit ByteBuffer round-trip \(UUID().uuidString)"
+    var buffer = ByteBuffer(string: content)
     let filename = "buf-\(UUID().uuidString).txt"
 
     try await client.upload(buffer: buffer, filename: filename, to: dir)
@@ -88,15 +88,15 @@ struct SFTPClientIntegrationTests {
   func streamingUploadDownloadRoundTrip() async throws {
     guard let client = makeClient() else { return }
 
-    // Build a payload larger than the 32 KB SFTP write-packet limit so we
-    // exercise the sub-chunking path in SFTPSession.upload(stream:path:).
-    let line    = "streaming-test line with some padding to reach target size. "
+    // Build a payload larger than the 32 KB SFTP write-packet limit.
+    let line = "streaming-test line with some padding to reach target size. "
     let payload = String(repeating: line, count: 600)  // ≈ 36 KB
     let payloadBytes = Array(payload.utf8)
     let filename = "stream-\(UUID().uuidString).txt"
 
-    // Produce an AsyncThrowingStream that yields 8 KB chunks.
-    let chunkSize = 8_192
+    // Produce 40 KB source chunks (> 32 KB SFTP write limit) so each chunk
+    // must be sub-divided into multiple SSH_FXP_WRITE packets inside the library.
+    let chunkSize = 40_000
     let stream = AsyncThrowingStream<ByteBuffer, Error> { continuation in
       var offset = 0
       while offset < payloadBytes.count {

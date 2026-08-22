@@ -43,7 +43,7 @@ final class SFTPChannelHandler: ChannelDuplexHandler, @unchecked Sendable {
 
   // ── State protected by NIOLockedValueBox (cross-isolation safe) ────────
   private let pending = PendingTable()
-  private let _version = NIOLockedValueBox<CheckedContinuation<Void, any Error>?>(nil)
+  private let _version = VersionLatch()
   private let _nextId = NIOLockedValueBox<UInt32>(1)
 
   // MARK: - Public API (called from SFTPSession actor)
@@ -55,30 +55,39 @@ final class SFTPChannelHandler: ChannelDuplexHandler, @unchecked Sendable {
     }
   }
 
-  func waitVersion() async throws {
-    try await withCheckedThrowingContinuation { cont in
-      _version.withLockedValue { $0 = cont }
-    }
+  // MARK: - Wait methods (register before flushing)
+  //
+  // Each `wait*` method takes an `action` closure that is called synchronously
+  // INSIDE `withCheckedThrowingContinuation` — after the pending entry is registered
+  // but before the task suspends. This guarantees that the outbound packet is only
+  // flushed once the response-routing entry exists, eliminating the flush-before-
+  // register race where a fast server response could arrive before `fulfill` has
+  // an entry to route it to (causing the response to be silently dropped and the
+  // caller to hang indefinitely).
+
+  /// Wait for the SFTP version handshake. Call `action` (flush) after registering.
+  func waitVersion(then action: @Sendable () -> Void = {}) async throws {
+    try await _version.wait(then: action)
   }
 
-  func waitHandle(id: UInt32) async throws -> ByteBuffer {
-    switch try await pending.wait(id: id) {
+  func waitHandle(id: UInt32, then action: @Sendable () -> Void = {}) async throws -> ByteBuffer {
+    switch try await pending.wait(id: id, then: action) {
     case .handle(let h): return h
     case .status(let code, let msg): throw SFTPError.serverError(code: code, message: msg)
     default: throw SFTPError.unexpectedResponse
     }
   }
 
-  func waitStatus(id: UInt32) async throws {
-    switch try await pending.wait(id: id) {
+  func waitStatus(id: UInt32, then action: @Sendable () -> Void = {}) async throws {
+    switch try await pending.wait(id: id, then: action) {
     case .status(let code, let msg):
       guard code == FX_OK else { throw SFTPError.serverError(code: code, message: msg) }
     default: throw SFTPError.unexpectedResponse
     }
   }
 
-  func waitData(id: UInt32) async throws -> ByteBuffer {
-    switch try await pending.wait(id: id) {
+  func waitData(id: UInt32, then action: @Sendable () -> Void = {}) async throws -> ByteBuffer {
+    switch try await pending.wait(id: id, then: action) {
     case .data(let buf): return buf
     case .status(let code, _) where code == FX_EOF: return ByteBuffer()
     case .status(let code, let msg): throw SFTPError.serverError(code: code, message: msg)
@@ -86,8 +95,8 @@ final class SFTPChannelHandler: ChannelDuplexHandler, @unchecked Sendable {
     }
   }
 
-  func waitNames(id: UInt32) async throws -> [String] {
-    switch try await pending.wait(id: id) {
+  func waitNames(id: UInt32, then action: @Sendable () -> Void = {}) async throws -> [String] {
+    switch try await pending.wait(id: id, then: action) {
     case .names(let ns): return ns
     case .status(let code, _) where code == FX_EOF: return []
     case .status(let code, let msg): throw SFTPError.serverError(code: code, message: msg)
@@ -122,12 +131,7 @@ final class SFTPChannelHandler: ChannelDuplexHandler, @unchecked Sendable {
     guard let type = buf.readInteger(as: UInt8.self) else { return }
     switch type {
     case FXP_VERSION:
-      let cont = _version.withLockedValue { v -> (CheckedContinuation<Void, any Error>)? in
-        let c = v
-        v = nil
-        return c
-      }
-      cont?.resume()
+      _version.fulfill()
 
     case FXP_STATUS:
       guard let id = buf.readInteger(endianness: .big, as: UInt32.self),
@@ -157,7 +161,6 @@ final class SFTPChannelHandler: ChannelDuplexHandler, @unchecked Sendable {
       else { return }
       var names: [String] = []
       for _ in 0..<cnt {
-        // filename string
         guard let nLen = buf.readInteger(endianness: .big, as: UInt32.self),
           Int(nLen) <= buf.readableBytes,
           let nBytes = buf.readBytes(length: Int(nLen))
@@ -169,9 +172,6 @@ final class SFTPChannelHandler: ChannelDuplexHandler, @unchecked Sendable {
         else { break }
         buf.moveReaderIndex(forwardBy: Int(lLen))
         // SFTP v3 ATTRS — conditional structure; flags word controls what follows.
-        // Assuming flags=0 (4-byte skip) is WRONG for IBM Sterling MFT and most
-        // real servers, which set SIZE, UIDGID, PERMISSIONS, and ACMODTIME bits.
-        // Parse properly so subsequent entries aren't misread. See RFC 4251 §7.
         guard skipSFTPAttrs(&buf) else { break }
       }
       pending.fulfill(id: id, with: .names(names))
@@ -191,23 +191,13 @@ final class SFTPChannelHandler: ChannelDuplexHandler, @unchecked Sendable {
   func channelInactive(context: ChannelHandlerContext) {
     partialBuffer = nil
     pending.failAll(with: SFTPError.connectionClosed)
-    let cont = _version.withLockedValue { v -> (CheckedContinuation<Void, any Error>)? in
-      let c = v
-      v = nil
-      return c
-    }
-    cont?.resume(throwing: SFTPError.connectionClosed)
+    _version.fail(with: SFTPError.connectionClosed)
     context.fireChannelInactive()
   }
 
   func errorCaught(context: ChannelHandlerContext, error: any Error) {
     pending.failAll(with: error)
-    let cont = _version.withLockedValue { v -> (CheckedContinuation<Void, any Error>)? in
-      let c = v
-      v = nil
-      return c
-    }
-    cont?.resume(throwing: error)
+    _version.fail(with: error)
     context.close(promise: nil)
   }
 }
@@ -217,7 +207,7 @@ final class SFTPChannelHandler: ChannelDuplexHandler, @unchecked Sendable {
 /// Skip one SFTP v3 `ATTRS` block from `buf`.
 ///
 /// SFTP v3 `ATTRS` is NOT a fixed-size field. The first 4 bytes are a flags word;
-/// additional fields are present only when the corresponding flag bit is set:
+/// additional fields are present only when the corresponding flag bit is set.
 ///
 /// | Bit  | Flag constant                    | Extra bytes                      |
 /// |------|----------------------------------|----------------------------------|
@@ -227,32 +217,26 @@ final class SFTPChannelHandler: ChannelDuplexHandler, @unchecked Sendable {
 /// | 0x08 | SSH_FILEXFER_ATTR_ACMODTIME      | uint32 atime + uint32 mtime (8)  |
 /// | 0x80000000 | SSH_FILEXFER_ATTR_EXTENDED | count + (string, string) pairs   |
 ///
-/// IBM Sterling MFT sends attrs with at least PERMISSIONS (0x04)
-/// set, and commonly SIZE | UIDGID | PERMISSIONS | ACMODTIME (0x0F) = 32 bytes total.
-/// Assuming flags=0 (4-byte skip) causes subsequent `SSH_FXP_NAME` entries to be
-/// parsed from the middle of the previous entry’s attrs — leading to corrupt name
-/// lengths and a fatal `ByteBuffer` precondition crash.
-///
 /// Returns `false` if the buffer is too short to parse the full attrs block.
 private func skipSFTPAttrs(_ buf: inout ByteBuffer) -> Bool {
   guard let flags = buf.readInteger(endianness: .big, as: UInt32.self) else { return false }
-  if flags & 0x0000_0001 != 0 {  // SIZE: uint64
+  if flags & 0x0000_0001 != 0 {
     guard buf.readableBytes >= 8 else { return false }
     buf.moveReaderIndex(forwardBy: 8)
   }
-  if flags & 0x0000_0002 != 0 {  // UIDGID: uint32 uid + uint32 gid
+  if flags & 0x0000_0002 != 0 {
     guard buf.readableBytes >= 8 else { return false }
     buf.moveReaderIndex(forwardBy: 8)
   }
-  if flags & 0x0000_0004 != 0 {  // PERMISSIONS: uint32
+  if flags & 0x0000_0004 != 0 {
     guard buf.readableBytes >= 4 else { return false }
     buf.moveReaderIndex(forwardBy: 4)
   }
-  if flags & 0x0000_0008 != 0 {  // ACMODTIME: uint32 atime + uint32 mtime
+  if flags & 0x0000_0008 != 0 {
     guard buf.readableBytes >= 8 else { return false }
     buf.moveReaderIndex(forwardBy: 8)
   }
-  if flags & 0x8000_0000 != 0 {  // EXTENDED: count + (string, string) pairs
+  if flags & 0x8000_0000 != 0 {
     guard let extCount = buf.readInteger(endianness: .big, as: UInt32.self) else { return false }
     for _ in 0..<extCount {
       guard let tLen = buf.readInteger(endianness: .big, as: UInt32.self),
@@ -268,10 +252,84 @@ private func skipSFTPAttrs(_ buf: inout ByteBuffer) -> Bool {
   return true
 }
 
-// MARK: - Pending request table
+// MARK: - VersionLatch
+
+/// Single-use latch for the SSH_FXP_VERSION handshake response.
+///
+/// Two-state design prevents the flush-before-register race:
+///   - `fulfill()` called before `wait()`:  stores `.arrived`; `wait()` resumes immediately.
+///   - `wait()` called before `fulfill()`:  stores `.pending(cont)`; `fulfill()` resumes it.
+private final class VersionLatch: Sendable {
+  private enum Slot: Sendable {
+    case pending(CheckedContinuation<Void, any Error>)
+    case arrived
+  }
+  private let box = NIOLockedValueBox<Slot?>(nil)
+
+  func wait(then action: @Sendable () -> Void) async throws {
+    try await withTaskCancellationHandler {
+      try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, any Error>) in
+        let alreadyArrived = box.withLockedValue { slot -> Bool in
+          if case .arrived = slot { return true }
+          slot = .pending(cont)
+          return false
+        }
+        if alreadyArrived {
+          cont.resume()
+        } else {
+          action()  // flush after slot is registered
+        }
+      }
+    } onCancel: {
+      let cont = self.box.withLockedValue { slot -> CheckedContinuation<Void, any Error>? in
+        guard case .pending(let c) = slot else { return nil }
+        slot = nil
+        return c
+      }
+      cont?.resume(throwing: CancellationError())
+    }
+  }
+
+  func fulfill() {
+    let cont = box.withLockedValue { slot -> CheckedContinuation<Void, any Error>? in
+      switch slot {
+      case .pending(let c):
+        slot = nil
+        return c
+      case nil:
+        slot = .arrived
+        return nil  // wait not yet called
+      case .arrived: return nil  // duplicate (ignore)
+      }
+    }
+    cont?.resume()
+  }
+
+  func fail(with error: any Error) {
+    let cont = box.withLockedValue { slot -> CheckedContinuation<Void, any Error>? in
+      guard case .pending(let c) = slot else {
+        slot = nil
+        return nil
+      }
+      slot = nil
+      return c
+    }
+    cont?.resume(throwing: error)
+  }
+}
+
+// MARK: - PendingTable
 
 /// Thread-safe table of in-flight SFTP request continuations.
-/// `Sendable` because `NIOLockedValueBox` provides isolation for all mutable state.
+///
+/// Two-state design prevents the flush-before-register race (Bug 2):
+///   - If `fulfill` fires before `wait` registers: stores `.arrived(r)`; `wait` resumes immediately.
+///   - If `wait` registers before `fulfill`: stores `.pending(cont)`; `fulfill` resumes it.
+///
+/// `withTaskCancellationHandler` in `wait` makes every pending continuation cancellable
+/// (Bug 4): when the enclosing task is cancelled the continuation is removed from the table
+/// and resumed with `CancellationError`, unblocking the task so `defer` blocks run and the
+/// SSH channel is properly closed.
 private final class PendingTable: Sendable {
   enum Response: Sendable {
     case handle(ByteBuffer)
@@ -280,24 +338,71 @@ private final class PendingTable: Sendable {
     case names([String])
   }
 
-  private let box = NIOLockedValueBox<[UInt32: CheckedContinuation<Response, any Error>]>([:])
+  private enum Slot: Sendable {
+    case pending(CheckedContinuation<Response, any Error>)
+    case arrived(Response)
+  }
 
-  func wait(id: UInt32) async throws -> Response {
-    try await withCheckedThrowingContinuation { cont in
-      box.withLockedValue { $0[id] = cont }
+  private let box = NIOLockedValueBox<[UInt32: Slot]>([:])
+
+  /// Register the pending entry, call `action` (flush), then suspend until the response
+  /// arrives or the task is cancelled.
+  ///
+  /// `action` is invoked synchronously inside `withCheckedThrowingContinuation` — after
+  /// the continuation is stored — so a response cannot arrive before the entry exists.
+  func wait(id: UInt32, then action: @Sendable () -> Void = {}) async throws -> Response {
+    try await withTaskCancellationHandler {
+      try await withCheckedThrowingContinuation { cont in
+        let alreadyArrived = box.withLockedValue { table -> Response? in
+          if case .arrived(let r) = table[id] {
+            table.removeValue(forKey: id)
+            return r
+          }
+          table[id] = .pending(cont)
+          return nil
+        }
+        if let r = alreadyArrived {
+          cont.resume(returning: r)  // response beat us; no suspension needed
+        } else {
+          action()  // flush only after slot is registered
+        }
+      }
+    } onCancel: {
+      let cont = self.box.withLockedValue { table -> CheckedContinuation<Response, any Error>? in
+        guard case .pending(let c) = table.removeValue(forKey: id) else { return nil }
+        return c
+      }
+      cont?.resume(throwing: CancellationError())
     }
   }
 
   func fulfill(id: UInt32, with response: Response) {
-    box.withLockedValue { $0.removeValue(forKey: id) }?.resume(returning: response)
+    let cont = box.withLockedValue { table -> CheckedContinuation<Response, any Error>? in
+      switch table[id] {
+      case .pending(let c):
+        table.removeValue(forKey: id)
+        return c
+      case nil:
+        // Continuation not yet registered — store response for pickup.
+        table[id] = .arrived(response)
+        return nil
+      case .arrived:
+        // Duplicate fulfill — ignore.
+        return nil
+      }
+    }
+    cont?.resume(returning: response)
   }
 
   func failAll(with error: any Error) {
-    let all = box.withLockedValue { table -> [(CheckedContinuation<Response, any Error>)] in
-      let v = Array(table.values)
+    let conts = box.withLockedValue { table -> [CheckedContinuation<Response, any Error>] in
+      let cs = table.values.compactMap { slot -> CheckedContinuation<Response, any Error>? in
+        guard case .pending(let c) = slot else { return nil }
+        return c
+      }
       table = [:]
-      return v
+      return cs
     }
-    for c in all { c.resume(throwing: error) }
+    for c in conts { c.resume(throwing: error) }
   }
 }
