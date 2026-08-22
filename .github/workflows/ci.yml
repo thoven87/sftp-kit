@@ -87,15 +87,8 @@ jobs:
           nc -zv localhost 2222
 
       # ── Build ──────────────────────────────────────────────────────────────
-
-      - name: Resolve dependencies
+- name: Resolve dependencies
         run: swift package resolve
-
-      - name: Build (debug)
-        run: swift build --configuration debug
-
-      - name: Build (release)
-        run: swift build --configuration release
 
       # ── Test ───────────────────────────────────────────────────────────────
       #

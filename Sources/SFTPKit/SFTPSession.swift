@@ -162,7 +162,7 @@ actor SFTPSession {
   // MARK: - Handshake
 
   nonisolated func handshake() async throws {
-    var buf = allocBuf(length: 4 + 1 + 4)
+    var buf = allocBuf(capacity: 4 + 1 + 4, allocator: channel.allocator)
     writeLen(&buf, 5)
     buf.writeInteger(UInt8(1))  // SSH_FXP_INIT
     writeU32(&buf, 3)  // version 3
@@ -191,6 +191,8 @@ actor SFTPSession {
       var remaining = data
       while remaining.readableBytes > 0 {
         let n = min(32_000, remaining.readableBytes)
+        // readSlice does not copy storage — it advances the reader index and
+        // returns a view sharing the same backing buffer (CoW).
         guard let chunk = remaining.readSlice(length: n) else { break }
         try await sendWrite(handle: handle, offset: offset, data: chunk)
         offset += UInt64(n)
@@ -275,21 +277,30 @@ actor SFTPSession {
   nonisolated func downloadChunks(path: String) -> AsyncThrowingStream<ByteBuffer, Error> {
     AsyncThrowingStream { continuation in
       let task = Task {
+        // Declare handle outside the do block so the error path can close it.
+        var handle: ByteBuffer? = nil
         do {
           let id = self.handler.nextId()
-          let handle = try await self.sendOpen(id: id, path: path, flags: 0x01)
+          handle = try await self.sendOpen(id: id, path: path, flags: 0x01)
           var offset: UInt64 = 0
           while !Task.isCancelled {
             let chunk = try await self.sendRead(
-              handle: handle, offset: offset, length: 32_768
+              handle: handle!, offset: offset, length: 32_768
             )
             guard chunk.readableBytes > 0 else { break }
             offset += UInt64(chunk.readableBytes)
             continuation.yield(chunk)
           }
-          try? await self.sendClose(handle: handle)
+          try? await self.sendClose(handle: handle!)
           continuation.finish()
         } catch {
+          // Best-effort close in a fresh unstructured Task so the close request
+          // is not immediately interrupted by the parent task’s cancellation.
+          // The SSH channel teardown (withSession defer) may race, but try? tolerates that.
+          if let h = handle {
+            let session = self
+            Task { try? await session.sendClose(handle: h) }
+          }
           continuation.finish(throwing: error)
         }
       }
@@ -314,9 +325,8 @@ actor SFTPSession {
   // to avoid the intermediate [UInt8] allocation and double copy (Bug 1).
 
   nonisolated func sendOpen(id: UInt32, path: String, flags: UInt32) async throws -> ByteBuffer {
-    let pathUTF8 = path.utf8
-    let payLen = 1 + 4 + 4 + pathUTF8.count + 4 + 4
-    var buf = allocBuf(length: 4 + payLen)
+    let payLen = 1 + 4 + 4 + path.utf8.count + 4 + 4
+    var buf = allocBuf(capacity: 4 + payLen, allocator: channel.allocator)
     writeLen(&buf, payLen)
     buf.writeInteger(UInt8(3))  // SSH_FXP_OPEN
     writeU32(&buf, id)
@@ -332,9 +342,8 @@ actor SFTPSession {
   }
 
   nonisolated func sendOpenDir(id: UInt32, path: String) async throws -> ByteBuffer {
-    let pathUTF8 = path.utf8
-    let payLen = 1 + 4 + 4 + pathUTF8.count
-    var buf = allocBuf(length: 4 + payLen)
+    let payLen = 1 + 4 + 4 + path.utf8.count
+    var buf = allocBuf(capacity: 4 + payLen, allocator: channel.allocator)
     writeLen(&buf, payLen)
     buf.writeInteger(UInt8(11))  // SSH_FXP_OPENDIR
     writeU32(&buf, id)
@@ -350,7 +359,7 @@ actor SFTPSession {
   nonisolated func sendClose(handle: ByteBuffer) async throws {
     let id = handler.nextId()
     let payLen = 1 + 4 + 4 + handle.readableBytes
-    var buf = allocBuf(length: 4 + payLen)
+    var buf = allocBuf(capacity: 4 + payLen, allocator: channel.allocator)
     writeLen(&buf, payLen)
     buf.writeInteger(UInt8(4))  // SSH_FXP_CLOSE
     writeU32(&buf, id)
@@ -369,7 +378,7 @@ actor SFTPSession {
   nonisolated func sendWrite(handle: ByteBuffer, offset: UInt64, data: ByteBuffer) async throws {
     let id = handler.nextId()
     let payLen = 1 + 4 + 4 + handle.readableBytes + 8 + 4 + data.readableBytes
-    var buf = allocBuf(length: 4 + payLen)
+    var buf = allocBuf(capacity: 4 + payLen, allocator: channel.allocator)
     writeLen(&buf, payLen)
     buf.writeInteger(UInt8(6))  // SSH_FXP_WRITE
     writeU32(&buf, id)
@@ -389,7 +398,7 @@ actor SFTPSession {
   {
     let id = handler.nextId()
     let payLen = 1 + 4 + 4 + handle.readableBytes + 8 + 4
-    var buf = allocBuf(length: 4 + payLen)
+    var buf = allocBuf(capacity: 4 + payLen, allocator: channel.allocator)
     writeLen(&buf, payLen)
     buf.writeInteger(UInt8(5))  // SSH_FXP_READ
     writeU32(&buf, id)
@@ -407,9 +416,8 @@ actor SFTPSession {
   /// SSH_FXP_REMOVE (opcode 13) — delete a file by absolute path.
   nonisolated func sendRemove(path: String) async throws {
     let id = handler.nextId()
-    let pathUTF8 = path.utf8
-    let payLen = 1 + 4 + 4 + pathUTF8.count
-    var buf = allocBuf(length: 4 + payLen)
+    let payLen = 1 + 4 + 4 + path.utf8.count
+    var buf = allocBuf(capacity: 4 + payLen, allocator: channel.allocator)
     writeLen(&buf, payLen)
     buf.writeInteger(UInt8(13))  // SSH_FXP_REMOVE
     writeU32(&buf, id)
@@ -425,7 +433,7 @@ actor SFTPSession {
   nonisolated func sendReadDir(handle: ByteBuffer) async throws -> [String] {
     let id = handler.nextId()
     let payLen = 1 + 4 + 4 + handle.readableBytes
-    var buf = allocBuf(length: 4 + payLen)
+    var buf = allocBuf(capacity: 4 + payLen, allocator: channel.allocator)
     writeLen(&buf, payLen)
     buf.writeInteger(UInt8(12))  // SSH_FXP_READDIR
     writeU32(&buf, id)
@@ -442,8 +450,11 @@ actor SFTPSession {
 
 // MARK: - Encoding helpers
 
-private func allocBuf(length: Int) -> ByteBuffer {
-  ByteBufferAllocator().buffer(capacity: length)
+/// Allocate an outbound packet buffer using the channel’s own allocator.
+/// Prefer `channel.allocator` over a fresh `ByteBufferAllocator()` so NIO can
+/// apply event-loop-specific pool configuration if the platform supports it.
+private func allocBuf(capacity: Int, allocator: ByteBufferAllocator) -> ByteBuffer {
+  allocator.buffer(capacity: capacity)
 }
 
 private func writeLen(_ buf: inout ByteBuffer, _ n: Int) {
