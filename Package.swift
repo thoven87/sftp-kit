@@ -24,19 +24,19 @@ let package = Package(
         .product(name: "Logging", package: "swift-log"),
       ],
       swiftSettings: [
-        .swiftLanguageMode(.v6),
+        .swiftLanguageMode(.v6)
       ]
-  ),
-  .testTarget(
+    ),
+    .testTarget(
       name: "SFTPKitTests",
       dependencies: [
-          "SFTPKit",
-          .product(name: "NIOEmbedded", package: "swift-nio"),
-          .product(name: "NIOCore",     package: "swift-nio"),
+        "SFTPKit",
+        .product(name: "NIOEmbedded", package: "swift-nio"),
+        .product(name: "NIOCore", package: "swift-nio"),
       ],
       swiftSettings: [
-          .swiftLanguageMode(.v6),
+        .swiftLanguageMode(.v6)
       ]
-    )
+    ),
   ]
 )

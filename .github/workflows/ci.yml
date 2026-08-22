@@ -8,13 +8,15 @@ on:
 
 jobs:
   build-and-test:
-    name: Build & Test (Ubuntu)
+    name: Build & Test (Ubuntu + OpenSSH)
     runs-on: ubuntu-latest
 
     container:
       # swift:6.1-noble = Swift 6.1 on Ubuntu 24.04 (Noble).
       # Pin to a specific digest in production to avoid silent toolchain changes.
       image: swift:6.1-noble
+      # Run as root so we can install packages and create users.
+      options: --user root
 
     steps:
       - name: Checkout
@@ -28,6 +30,64 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-spm-
 
+      # ── SFTP server setup ──────────────────────────────────────────────────
+      #
+      # We install OpenSSH server directly in the Swift container rather than
+      # using a service container because Docker-in-Docker adds complexity and
+      # networking overhead. The sshd process runs in the background on port 2222
+      # (avoids requiring root-level port 22 capabilities).
+      #
+      # The test user layout:
+      #   username : testuser
+      #   password : testpass   (never used outside this ephemeral CI container)
+      #   SFTP dir : /home/testuser/upload   (accessed as "upload" over SFTP)
+      #
+      - name: Install and configure OpenSSH server
+        run: |
+          apt-get update -qq
+          apt-get install -y --no-install-recommends openssh-server netcat-openbsd
+
+          # Create test user and upload directory.
+          useradd -m testuser
+          echo "testuser:testpass" | chpasswd
+          mkdir -p /home/testuser/upload
+          chown testuser:testuser /home/testuser/upload
+
+          # Generate host keys for sshd.
+          ssh-keygen -A
+
+          # Configure sshd:
+          #   - Enable password authentication (disabled by default on Noble).
+          #   - Disable PAM to avoid interactive auth prompts.
+          #   - Restrict to SFTP subsystem only (ChrootDirectory is optional here
+          #     since the test dir is already scoped per-user).
+          #   - Listen on 2222 so we don't need root-level capabilities.
+          mkdir -p /var/run/sshd
+          cat > /etc/ssh/sshd_config << 'EOF'
+          Port 2222
+          HostKey /etc/ssh/ssh_host_ed25519_key
+          HostKey /etc/ssh/ssh_host_rsa_key
+          PasswordAuthentication yes
+          ChallengeResponseAuthentication no
+          UsePAM no
+          Subsystem sftp /usr/lib/openssh/sftp-server
+          EOF
+
+          # Start sshd in the background.
+          /usr/sbin/sshd -f /etc/ssh/sshd_config
+
+          # Block until port 2222 is accepting connections (up to 10 s).
+          for i in $(seq 1 10); do
+            nc -z localhost 2222 && echo "sshd ready" && break
+            echo "Waiting for sshd... ($i)"
+            sleep 1
+          done
+
+          # Smoke-test: confirm sshd is still running.
+          nc -zv localhost 2222
+
+      # ── Build ──────────────────────────────────────────────────────────────
+
       - name: Resolve dependencies
         run: swift package resolve
 
@@ -37,8 +97,22 @@ jobs:
       - name: Build (release)
         run: swift build --configuration release
 
+      # ── Test ───────────────────────────────────────────────────────────────
+      #
+      # SFTP_* env vars are picked up by SFTPClientIntegrationTests.
+      # When these vars are absent the integration tests skip silently,
+      # so the same test binary works for both CI and local development.
+      #
       - name: Test
+        env:
+          SFTP_HOST: localhost
+          SFTP_PORT: "2222"
+          SFTP_USER: testuser
+          SFTP_PASS: testpass
+          SFTP_DIR:  upload
         run: swift test --enable-code-coverage
+
+      # ── Coverage ───────────────────────────────────────────────────────────
 
       - name: Generate coverage report
         run: |
