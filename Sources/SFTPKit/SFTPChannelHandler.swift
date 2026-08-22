@@ -235,35 +235,37 @@ final class SFTPChannelHandler: ChannelDuplexHandler, @unchecked Sendable {
 ///
 /// Returns `false` if the buffer is too short to parse the full attrs block.
 private func skipSFTPAttrs(_ buf: inout ByteBuffer) -> Bool {
-    guard let flags = buf.readInteger(endianness: .big, as: UInt32.self) else { return false }
-    if flags & 0x00000001 != 0 {          // SIZE: uint64
-        guard buf.readableBytes >= 8 else { return false }
-        buf.moveReaderIndex(forwardBy: 8)
+  guard let flags = buf.readInteger(endianness: .big, as: UInt32.self) else { return false }
+  if flags & 0x0000_0001 != 0 {  // SIZE: uint64
+    guard buf.readableBytes >= 8 else { return false }
+    buf.moveReaderIndex(forwardBy: 8)
+  }
+  if flags & 0x0000_0002 != 0 {  // UIDGID: uint32 uid + uint32 gid
+    guard buf.readableBytes >= 8 else { return false }
+    buf.moveReaderIndex(forwardBy: 8)
+  }
+  if flags & 0x0000_0004 != 0 {  // PERMISSIONS: uint32
+    guard buf.readableBytes >= 4 else { return false }
+    buf.moveReaderIndex(forwardBy: 4)
+  }
+  if flags & 0x0000_0008 != 0 {  // ACMODTIME: uint32 atime + uint32 mtime
+    guard buf.readableBytes >= 8 else { return false }
+    buf.moveReaderIndex(forwardBy: 8)
+  }
+  if flags & 0x8000_0000 != 0 {  // EXTENDED: count + (string, string) pairs
+    guard let extCount = buf.readInteger(endianness: .big, as: UInt32.self) else { return false }
+    for _ in 0..<extCount {
+      guard let tLen = buf.readInteger(endianness: .big, as: UInt32.self),
+        Int(tLen) <= buf.readableBytes
+      else { return false }
+      buf.moveReaderIndex(forwardBy: Int(tLen))
+      guard let dLen = buf.readInteger(endianness: .big, as: UInt32.self),
+        Int(dLen) <= buf.readableBytes
+      else { return false }
+      buf.moveReaderIndex(forwardBy: Int(dLen))
     }
-    if flags & 0x00000002 != 0 {          // UIDGID: uint32 uid + uint32 gid
-        guard buf.readableBytes >= 8 else { return false }
-        buf.moveReaderIndex(forwardBy: 8)
-    }
-    if flags & 0x00000004 != 0 {          // PERMISSIONS: uint32
-        guard buf.readableBytes >= 4 else { return false }
-        buf.moveReaderIndex(forwardBy: 4)
-    }
-    if flags & 0x00000008 != 0 {          // ACMODTIME: uint32 atime + uint32 mtime
-        guard buf.readableBytes >= 8 else { return false }
-        buf.moveReaderIndex(forwardBy: 8)
-    }
-    if flags & 0x80000000 != 0 {          // EXTENDED: count + (string, string) pairs
-        guard let extCount = buf.readInteger(endianness: .big, as: UInt32.self) else { return false }
-        for _ in 0..<extCount {
-            guard let tLen = buf.readInteger(endianness: .big, as: UInt32.self),
-                  Int(tLen) <= buf.readableBytes else { return false }
-            buf.moveReaderIndex(forwardBy: Int(tLen))
-            guard let dLen = buf.readInteger(endianness: .big, as: UInt32.self),
-                  Int(dLen) <= buf.readableBytes else { return false }
-            buf.moveReaderIndex(forwardBy: Int(dLen))
-        }
-    }
-    return true
+  }
+  return true
 }
 
 // MARK: - Pending request table
