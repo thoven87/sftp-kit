@@ -86,8 +86,7 @@ jobs:
           # Smoke-test: confirm sshd is still running.
           nc -zv localhost 2222
 
-      # ── Build ──────────────────────────────────────────────────────────────
-- name: Resolve dependencies
+      - name: Resolve dependencies
         run: swift package resolve
 
       # ── Test ───────────────────────────────────────────────────────────────
